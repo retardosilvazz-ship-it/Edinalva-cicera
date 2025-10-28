@@ -1,0 +1,503 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local player = Players.LocalPlayer
+
+-- Parâmetros e tema
+local FLOAT_SIZE = Vector3.new(100,3,100)
+local FLOAT_Y_OFFSET = 6
+local FLOAT_LAG = 0.019
+local FLOATV2_STEP = 4
+local FLOATV2_SIZE = Vector3.new(8,1,8)
+local FLOATV2_DISTANCE = 4 -- Distância à frente do personagem
+local FLOATV2_GENERATE_DELAY = 0.08
+local FLOATV2_TAG = "FloatV2_"..HttpService:GenerateGUID(false):sub(1,7)
+local FLOAT_TAG = "Float_"..HttpService:GenerateGUID(false):sub(1,7)
+local PLATFORM_TAG = "Plat_"..HttpService:GenerateGUID(false):sub(1,7)
+local normalSpeed = 16
+local BOOSTED_SPEED = 110
+local DEFAULT_FOV = workspace.CurrentCamera.FieldOfView
+local BOOSTED_FOV = 110
+local mapTransparency = 0.5
+
+local colBG = Color3.fromRGB(28,24,44)
+local colHeader = Color3.fromRGB(50,38,85)
+local colAccent = Color3.fromRGB(132,85,255)
+local colBtn = Color3.fromRGB(99,102,241)
+local colBtnOn = Color3.fromRGB(52,211,153)
+local colBtnDanger = Color3.fromRGB(239,68,68)
+local colTxt = Color3.fromRGB(240,240,255)
+local colTxtSub = Color3.fromRGB(180,180,200)
+
+local screenGui, mainFrame, openBtn
+local buttonList = {}
+
+local savedCFrame, saved = nil, false
+local noclipActive, noclipConn, noclipBaseActive = false, nil, false
+local speedActive, fovBoostActive, floatActive = false, false, false
+local floatPart, floatConn = nil, nil
+
+local floatV2Active = false
+local floatV2GenConn = nil
+
+local floatV3Active = false
+local floatV3Conn = nil
+local oldGravity = workspace.Gravity
+local oldJump = nil
+local oldSpeed = nil
+
+---------------------------------------------------------------------
+-- Utilitários
+---------------------------------------------------------------------
+local function makeUICorner(obj, rad)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, rad or 10)
+    c.Parent = obj
+end
+
+local function makeDraggable(gui, dragBar)
+    local dragging, dragInput, mousePos, guiStartPos = false
+    local dragTarget = dragBar or gui
+    dragTarget.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging, mousePos, guiStartPos = true, input.Position, gui.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    dragTarget.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement then dragInput = input end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - mousePos
+            gui.Position = UDim2.new(guiStartPos.X.Scale, guiStartPos.X.Offset+delta.X, guiStartPos.Y.Scale, guiStartPos.Y.Offset+delta.Y)
+        end
+    end)
+end
+
+local function isCharacterPart(part)
+    if not part or not part.Parent then return false end
+    local parent = part.Parent
+    if Players:GetPlayerFromCharacter(parent) then return true end
+    if parent:IsA("Accessory") then return true end
+    if parent:FindFirstChildOfClass("Humanoid") then return true end
+    return false
+end
+
+local function getFloorPartsUnderPlayer()
+    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return {} end
+    local px, py, pz = root.Position.X, root.Position.Y, root.Position.Z
+    local psize = root.Size or Vector3.new(2,2,1)
+    local results = {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and obj.CanCollide and not isCharacterPart(obj) then
+            local topY = obj.Position.Y + obj.Size.Y/2
+            if math.abs(obj.Position.X - px) <= (obj.Size.X/2 + psize.X/2 + 3)
+            and math.abs(obj.Position.Z - pz) <= (obj.Size.Z/2 + psize.Z/2 + 3)
+            and topY < py - 0.5 and topY > py - 12 then
+                results[obj] = true
+            end
+        end
+    end
+    return results
+end
+
+local originalTransparency = {}
+local function setNoclipBase(state)
+    noclipBaseActive = state
+    if state then
+        local floorParts = getFloorPartsUnderPlayer()
+        for _, part in ipairs(workspace:GetDescendants()) do
+            if part:IsA("BasePart") and not isCharacterPart(part) then
+                if not floorParts[part] then
+                    if originalTransparency[part] == nil then
+                        originalTransparency[part] = part.Transparency
+                    end
+                    part.Transparency = mapTransparency
+                end
+            end
+        end
+    else
+        for part, orig in pairs(originalTransparency) do
+            if part and part.Parent then
+                part.Transparency = orig or 0
+            end
+        end
+        originalTransparency = {}
+    end
+end
+
+-- Noclip (só no personagem local)
+local function setNoclip(state)
+    noclipActive = state
+    if noclipConn then noclipConn:Disconnect() end
+    if noclipActive then
+        noclipConn = RunService.Stepped:Connect(function()
+            local char = player.Character
+            if not char then return end
+            for _, pt in ipairs(char:GetChildren()) do
+                if pt:IsA("BasePart") then pt.CanCollide = false end
+            end
+        end)
+    else
+        local char = player.Character
+        if char then
+            for _, pt in ipairs(char:GetChildren()) do
+                if pt:IsA("BasePart") then pt.CanCollide = true end
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------------
+-- Float UNPATCHABLE
+---------------------------------------------------------------------
+local function activateFloat(state)
+    floatActive = state
+    if floatConn then floatConn:Disconnect() floatConn = nil end
+    if floatPart and floatPart.Parent then floatPart:Destroy() floatPart = nil end
+    if floatActive then
+        local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+        floatPart = Instance.new("Part")
+        floatPart.Name = FLOAT_TAG
+        floatPart.Anchored = true
+        floatPart.CanCollide = true
+        floatPart.Transparency = 0.28
+        floatPart.Color = Color3.fromRGB(127,0,255)
+        floatPart.Size = FLOAT_SIZE
+        floatPart.Position = root.Position - Vector3.new(0,FLOAT_Y_OFFSET,0)
+        floatPart.Parent = workspace
+        floatConn = RunService.Heartbeat:Connect(function()
+            local char = player.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if not (floatActive and floatPart and floatPart.Parent and root) then return end
+            if (Vector3.new(floatPart.Position.X,0,floatPart.Position.Z) - Vector3.new(root.Position.X,0,root.Position.Z)).Magnitude > 1 then
+                floatPart.Position = Vector3.new(root.Position.X, floatPart.Position.Y, root.Position.Z)
+            end
+            local targetY = root.Position.Y - FLOAT_Y_OFFSET
+            if floatPart.Position.Y > targetY then
+                floatPart.Position = Vector3.new(floatPart.Position.X, floatPart.Position.Y + (targetY - floatPart.Position.Y) * FLOAT_LAG, floatPart.Position.Z)
+            else
+                floatPart.Position = Vector3.new(floatPart.Position.X, math.min(targetY, floatPart.Position.Y + 1.7), floatPart.Position.Z)
+            end
+        end)
+    end
+end
+
+local function stopFloat()
+    floatActive = false
+    if floatConn then floatConn:Disconnect() floatConn = nil end
+    -- Não destrói a barreira, apenas a deixa imóvel
+    -- floatPart permanece no workspace, imóvel
+end
+
+---------------------------------------------------------------------
+-- Float V2 (agora para frente)
+---------------------------------------------------------------------
+local function clearFloatV2()
+    for _, p in ipairs(workspace:GetChildren()) do
+        if p:IsA("Part") and p.Name == FLOATV2_TAG then
+            p:Destroy()
+        end
+    end
+end
+
+local function activateFloatV2(state)
+    floatV2Active = state
+    if floatV2GenConn then floatV2GenConn:Disconnect() floatV2GenConn = nil end
+    if not floatV2Active then
+        clearFloatV2()
+        return
+    end
+    floatV2GenConn = RunService.Heartbeat:Connect(function()
+        local char = player.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (floatV2Active and root) then return end
+        local look = root.CFrame.LookVector
+        local pos = root.Position + look * FLOATV2_DISTANCE
+        local part = Instance.new("Part")
+        part.Size = FLOATV2_SIZE
+        part.Anchored = true
+        part.CanCollide = true
+        part.Transparency = 0.28
+        part.Color = Color3.fromRGB(200,200,255)
+        part.Material = Enum.Material.SmoothPlastic
+        part.Name = FLOATV2_TAG
+        part.CFrame = CFrame.new(pos)
+        part.Parent = workspace
+        task.delay(14, function() if part and part.Parent then part:Destroy() end end)
+        task.wait(FLOATV2_GENERATE_DELAY)
+    end)
+end
+
+---------------------------------------------------------------------
+-- Float V3
+---------------------------------------------------------------------
+local function activateFloatV3(state)
+    floatV3Active = state
+    local char = player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildWhichIsA("Humanoid")
+    if floatV3Conn then floatV3Conn:Disconnect() floatV3Conn = nil end
+    workspace.Gravity = oldGravity
+    if hum and oldJump then hum.JumpPower = oldJump end
+    if hum and oldSpeed then hum.WalkSpeed = oldSpeed end
+
+    if not floatV3Active then return end
+
+    workspace.Gravity = 0
+    if hum then
+        oldJump = hum.JumpPower
+        oldSpeed = hum.WalkSpeed
+        hum.JumpPower = 0
+        hum.WalkSpeed = 35
+    end
+
+    floatV3Conn = RunService.Heartbeat:Connect(function()
+        if not floatV3Active then return end
+        local char = player.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildWhichIsA("Humanoid")
+        if not (root and hum) then return end
+        local move = Vector3.new()
+        if UserInputService:IsKeyDown(Enum.KeyCode.W) then move = move + workspace.CurrentCamera.CFrame.LookVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.S) then move = move - workspace.CurrentCamera.CFrame.LookVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.A) then move = move - workspace.CurrentCamera.CFrame.RightVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.D) then move = move + workspace.CurrentCamera.CFrame.RightVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.E) then move = move + Vector3.new(0,1,0) end
+        if UserInputService:IsKeyDown(Enum.KeyCode.Q) then move = move - Vector3.new(0,1,0) end
+        if move.Magnitude > 0 then
+            root.Velocity = move.Unit * 38
+        else
+            root.Velocity = Vector3.new(0,0,0)
+        end
+    end)
+end
+
+---------------------------------------------------------------------
+-- Platform Multiple
+local function createPlatform()
+    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if root then
+        local barrier = Instance.new("Part")
+        barrier.Size = FLOAT_SIZE
+        barrier.Anchored = true
+        barrier.CanCollide = true
+        barrier.Transparency = 0.28
+        barrier.Color = Color3.fromRGB(127,0,255)
+        barrier.Position = root.Position - Vector3.new(0,FLOAT_Y_OFFSET,0)
+        barrier.Name = PLATFORM_TAG
+        barrier.Parent = workspace
+    end
+end
+
+local function removePlatforms()
+    for _, p in ipairs(workspace:GetChildren()) do
+        if p:IsA("Part") and p.Name == PLATFORM_TAG then
+            p:Destroy()
+        end
+    end
+end
+
+---------------------------------------------------------------------
+-- MENU
+---------------------------------------------------------------------
+local function createMenu()
+    if player.PlayerGui:FindFirstChild("Hub11UI") then player.PlayerGui.Hub11UI:Destroy() end
+    if screenGui then screenGui:Destroy() end
+    screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "Hub11UI"
+    screenGui.Parent = player:WaitForChild("PlayerGui")
+    screenGui.ResetOnSpawn = false
+
+    mainFrame = Instance.new("Frame")
+    mainFrame.Size = UDim2.new(0, 230, 0, 300)
+    mainFrame.Position = UDim2.new(0.5, -115, 0.5, -150)
+    mainFrame.BackgroundColor3 = colBG
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Parent = screenGui
+    mainFrame.ClipsDescendants = true
+    makeUICorner(mainFrame, 14)
+    mainFrame.ZIndex = 10
+
+    local header = Instance.new("Frame")
+    header.Size = UDim2.new(1,0,0,32)
+    header.BackgroundColor3 = colHeader
+    header.BorderSizePixel = 0
+    header.Parent = mainFrame
+    header.ZIndex = 11
+    makeUICorner(header, 14)
+
+    local title = Instance.new("TextLabel")
+    title.Text = "💠 11' hub"
+    title.Font = Enum.Font.GothamBlack
+    title.TextSize = 17
+    title.TextColor3 = colAccent
+    title.BackgroundTransparency = 1
+    title.Size = UDim2.new(1, -60, 1, 0)
+    title.Position = UDim2.new(0, 16, 0, 0)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = header
+    title.ZIndex = 12
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0,24,0,24)
+    closeBtn.Position = UDim2.new(1,-28,0,4)
+    closeBtn.BackgroundColor3 = colBtnDanger
+    closeBtn.Text = "✕"
+    closeBtn.TextColor3 = Color3.fromRGB(255,255,255)
+    closeBtn.Font = Enum.Font.GothamBlack
+    closeBtn.TextSize = 15
+    closeBtn.ZIndex = 12
+    closeBtn.Parent = header
+    makeUICorner(closeBtn, 8)
+    closeBtn.MouseButton1Click:Connect(function()
+        mainFrame.Visible = false
+        openBtn.Visible = true
+    end)
+    makeDraggable(mainFrame, header)
+
+    local subtitle = Instance.new("TextLabel")
+    subtitle.Text = "Utilidades rápidas e seguras!"
+    subtitle.Font = Enum.Font.Gotham
+    subtitle.TextSize = 13
+    subtitle.TextColor3 = colTxtSub
+    subtitle.BackgroundTransparency = 1
+    subtitle.Size = UDim2.new(1,-34,0,18)
+    subtitle.Position = UDim2.new(0,17,0,34)
+    subtitle.TextXAlignment = Enum.TextXAlignment.Left
+    subtitle.Parent = mainFrame
+    subtitle.ZIndex = 11
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -16, 1, -62)
+    scroll.Position = UDim2.new(0,8, 0, 54)
+    scroll.BackgroundTransparency = 1
+    scroll.BorderSizePixel = 0
+    scroll.CanvasSize = UDim2.new(0,0,0,300)
+    scroll.ScrollBarThickness = 6
+    scroll.Parent = mainFrame
+    scroll.ZIndex = 10
+
+    local btnY, btnH, btnPad = 0, 22, 6
+    local function makeButton(txt, icon, color, callback)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -8, 0, btnH)
+        btn.Position = UDim2.new(0,4, 0, btnY)
+        btn.BackgroundColor3 = color or colBtn
+        btn.TextColor3 = colTxt
+        btn.Text = (icon and (icon.." ") or "")..txt
+        btn.Font = Enum.Font.GothamSemibold
+        btn.TextSize = 12
+        btn.ZIndex = 12
+        btn.Parent = scroll
+        makeUICorner(btn, 7)
+        btn.MouseButton1Click:Connect(callback)
+        btnY = btnY + btnH + btnPad
+        scroll.CanvasSize = UDim2.new(0,0,0,btnY+btnPad)
+        table.insert(buttonList, btn)
+        return btn
+    end
+
+    makeButton("Salvar posição", "📌", colBtn, function()
+        local character = player.Character or player.CharacterAdded:Wait()
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if root then
+            savedCFrame = root.CFrame
+            saved = true
+            buttonList[1].Text = "✅ Salvo!"
+            task.wait(0.7) buttonList[1].Text = "📌 Salvar posição"
+        end
+    end)
+    makeButton("Teleportar", "⚡", colBtn, function()
+        local character = player.Character or player.CharacterAdded:Wait()
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if saved and savedCFrame and root then
+            root.CFrame = savedCFrame
+            buttonList[2].Text = "✅ Teleportado!"
+            task.wait(0.7) buttonList[2].Text = "⚡ Teleportar"
+        end
+    end)
+    makeButton("Noclip", "👻", colBtn, function()
+        setNoclip(not noclipActive)
+        buttonList[3].BackgroundColor3 = noclipActive and colBtnOn or colBtn
+    end)
+    makeButton("Noclip Base", "🏛️", colBtn, function()
+        setNoclipBase(not noclipBaseActive)
+        buttonList[4].BackgroundColor3 = noclipBaseActive and colBtnOn or colBtn
+    end)
+    makeButton("Speed Boost", "💨", colBtn, function()
+        speedActive = not speedActive
+        buttonList[5].BackgroundColor3 = speedActive and colBtnOn or colBtn
+        local char = player.Character
+        local hum = char and char:FindFirstChildWhichIsA("Humanoid")
+        if hum then hum.WalkSpeed = speedActive and BOOSTED_SPEED or normalSpeed end
+    end)
+    makeButton("FOV Boost", "👁️", colBtn, function()
+        fovBoostActive = not fovBoostActive
+        buttonList[6].BackgroundColor3 = fovBoostActive and colBtnOn or colBtn
+        local cam = workspace.CurrentCamera
+        if cam then cam.FieldOfView = fovBoostActive and BOOSTED_FOV or DEFAULT_FOV end
+    end)
+    makeButton("Float", "🟪", colBtn, function()
+        activateFloat(not floatActive)
+        buttonList[7].BackgroundColor3 = floatActive and colBtnOn or colBtn
+    end)
+    makeButton("Stop Float", "⛔", colBtnDanger, function()
+        stopFloat()
+        buttonList[7].BackgroundColor3 = colBtn
+    end)
+    makeButton("Platform Multiple", "🟣", colBtn, createPlatform)
+    makeButton("Platform Leave", "❌", colBtnDanger, removePlatforms)
+    makeButton("Float V2", "⬆️", colAccent, function()
+        floatV2Active = not floatV2Active
+        activateFloatV2(floatV2Active)
+        buttonList[13].BackgroundColor3 = floatV2Active and colBtnOn or colAccent
+    end)
+    makeButton("Float V3", "🛸", colAccent, function()
+        floatV3Active = not floatV3Active
+        activateFloatV3(floatV3Active)
+        buttonList[14].BackgroundColor3 = floatV3Active and colBtnOn or colAccent
+    end)
+
+    if openBtn then openBtn:Destroy() end
+    openBtn = Instance.new("TextButton")
+    openBtn.Name = "OpenMenuButton"
+    openBtn.Text = "☰ Abrir menu"
+    openBtn.Size = UDim2.new(0, 90, 0, 24)
+    openBtn.Position = UDim2.new(0,20, 0, 70)
+    openBtn.BackgroundColor3 = colAccent
+    openBtn.TextColor3 = Color3.fromRGB(255,255,255)
+    openBtn.Font = Enum.Font.GothamBlack
+    openBtn.TextSize = 14
+    openBtn.Parent = screenGui
+    openBtn.Visible = false
+    makeUICorner(openBtn, 12)
+    openBtn.MouseButton1Click:Connect(function()
+        mainFrame.Visible = true
+        openBtn.Visible = false
+    end)
+    makeDraggable(openBtn)
+end
+
+if player.Character then
+    createMenu()
+end
+
+player.CharacterAdded:Connect(function()
+    task.wait(0.1)
+    createMenu()
+    if speedActive then
+        local hum = player.Character:FindFirstChildWhichIsA("Humanoid")
+        if hum then hum.WalkSpeed = BOOSTED_SPEED end
+    end
+    if fovBoostActive then
+        local cam = workspace.CurrentCamera
+        if cam then cam.FieldOfView = BOOSTED_FOV end
+    end
+end)
